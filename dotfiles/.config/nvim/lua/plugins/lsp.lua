@@ -6,6 +6,11 @@ return {
       vim.lsp.config("ts_ls", {})
       vim.lsp.config("jdtls", {})
 
+      -- C / C++：clangd 同时服务 c、cpp（还有 objc、cuda），lspconfig 的默认
+      -- filetypes 与 root_markers 已经够用，这里不再覆盖。
+      -- 想要编译标志级精度就在项目根放 compile_commands.json（见 README）。
+      vim.lsp.config("clangd", {})
+
       -- Typst：tinymist 提供语言服务、格式化、导出与 Web 预览命令。
       -- 只在装了 tinymist 的机器上启用，缺了不报错。
       if vim.fn.executable("tinymist") == 1 then
@@ -17,14 +22,13 @@ return {
         vim.lsp.enable("tinymist", true)
       end
       -- vim.lsp.config("gopls", {})
-      -- vim.lsp.config("clangd", {})
       -- vim.lsp.config("rust_analyzer", {})
 
       vim.lsp.enable("pyright", true)
       vim.lsp.enable("ts_ls", true)
       vim.lsp.enable("jdtls", true)
+      vim.lsp.enable("clangd", true)
       -- vim.lsp.enable("gopls", true)
-      -- vim.lsp.enable("clangd", true)
       -- vim.lsp.enable("rust_analyzer", true)
 
       vim.api.nvim_create_autocmd("LspAttach", {

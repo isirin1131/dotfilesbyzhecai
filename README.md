@@ -27,7 +27,7 @@ dotfiles/
 - **插件管理器：** lazy.nvim（在 `init.lua` 中引导启动）
 - **Leader 键：** 空格
 - **插件定义：** `lua/plugins/` 下每个文件返回一个 lazy.nvim spec，自动导入
-- **外部依赖（brew）：** `tree-sitter-cli`（编译 parser）、`tinymist`（Typst LSP 与预览），以及 `pyright`、`typescript-language-server`、`jdtls`
+- **外部依赖（brew）：** `tree-sitter-cli`（编译 parser）、`tinymist`（Typst LSP 与预览），以及 `pyright`、`typescript-language-server`、`jdtls`；C / C++ 用 `clangd`，Xcode Command Line Tools 已自带 `/usr/bin/clangd`，无需额外安装
 - **已关闭：** Python 3 provider（未使用 Python 插件，省去打开 `.py` 时的探测耗时）
 
 | 文件 | 内容 |
@@ -35,11 +35,20 @@ dotfiles/
 | `ui.lua` | nvim-tree、lualine、gruvbox（透明模式） |
 | `fzf.lua` | fzf-lua 模糊搜索 |
 | `git.lua` | gitsigns（行内 blame、diff） |
-| `lsp.lua` | nvim-lspconfig（pyright / ts_ls / jdtls / tinymist），Typst 浏览器预览 |
+| `lsp.lua` | nvim-lspconfig（pyright / ts_ls / jdtls / clangd / tinymist），Typst 浏览器预览 |
 | `trouble.lua` | Trouble（诊断列表） |
 | `completion.lua` | blink.cmp 自动补全 |
 | `treesitter.lua` | nvim-treesitter（main 分支）：安装 parser，FileType 时启用高亮 |
 | `render-markdown.lua` | render-markdown.nvim（Markdown 在 buffer 内渲染） |
+
+### C / C++（clangd）
+
+`clangd` 在 `.c` / `.cpp` 上自动 attach，通用 LSP 键位（`gd`、`gr`、`K`、`<leader>rn`）与 Trouble 诊断直接可用，补全走 blink.cmp。
+
+- **解析精度：** 项目根放 `compile_commands.json`（CMake 加 `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`，或用 `bear -- make` 生成），clangd 就按真实编译标志解析；没有该文件时退化为推测模式，仍可跳转和补全。
+- **clangd 自带命令：** `:LspClangdSwitchSourceHeader`（源文件 / 头文件互跳）、`:LspClangdShowSymbolInfo`。
+- **坑：** `compile_flags.txt` 对该目录下所有文件生效。C 与 C++ 混放的目录不要在里写 `-std=c11`，否则 C++ 会按 C 解析并报一堆错；混放场景请用 `compile_commands.json`。
+- **换上游 clangd：** Apple 自带的 `/usr/bin/clangd` 能自动找到 Xcode SDK 与 libc++ 头文件，够用；想用 LLVM 官方版本可 `brew install llvm`，再把 `clangd` 的 `cmd` 指向 `$(brew --prefix llvm)/bin/clangd`。
 
 ### 常用快捷键
 
