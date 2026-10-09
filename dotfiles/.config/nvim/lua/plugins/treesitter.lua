@@ -6,7 +6,7 @@ local parsers = {
   "python", "go", "c", "cpp",
   "javascript", "typescript", "html", "css",
   "rust", "java", "bash",
-  "typst", "svelte",
+  "typst", "svelte", "meson",
 }
 
 return {
