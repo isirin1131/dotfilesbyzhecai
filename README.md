@@ -5,10 +5,10 @@
 ## 安装
 
 ```bash
-./autoconfig.sh ./dotfiles
+./autoconfig.py ./dotfiles
 ```
 
-将 `dotfiles/` 中的文件递归地符号链接到 `$HOME`，自动处理 `.config/` 与 `.local/` 子目录结构。
+使用纯标准库 Python 3 将 `dotfiles/` 中的文件递归地符号链接到 `$HOME`，自动处理 `.config/` 与 `.local/` 子目录结构。
 注意：新增配置文件后需要重新运行一次该脚本，新文件才会被链接。
 
 ## 目录结构

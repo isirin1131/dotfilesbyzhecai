@@ -1,256 +1,356 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""初始化 Git 仓库、复制 AGENTS.md 模板、绑定多端 pushurl 并可选自动建库。"""
 
-usage() {
-    cat << 'EOF'
-用法: git init-multi [选项] [目标目录]
+from __future__ import annotations
 
-为新项目（或已有项目）执行：
-  1. git init（若尚未初始化）
-  2. 复制 ~/.config/git/repo-template/AGENTS.md 模板（若目标目录尚无 AGENTS.md）
-  3. 从 ~/.gitconfig.local 读取（或在首次使用时交互引导保存）多端配置
-  4. 为 origin 绑定 GitHub + VPS（+ 可选 Gitee）推送地址
-  5. 若已登录 gh / gitee CLI 且允许建库，自动在远端创建私有库（默认）及 VPS 裸仓库
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional
 
-选项:
-  --no-gitee, --sensitive  敏感库模式：不配置 Gitee remote，也不在 Gitee 建库
-  --public                 远端自动建库时设为公开仓库（默认 --private 私有）
-  --no-create              只配置本地仓库与 remote，不创建任何远端/VPS 仓库
-  --no-ssh                 仅跳过 SSH 初始化 VPS 裸仓库
-  -h, --help               显示帮助信息
-EOF
-}
 
-skip_gitee=0
-skip_ssh=0
-skip_create=0
-visibility="private"
-target_dir="."
-positional_set=0
+LOCAL_CFG = Path.home() / ".gitconfig.local"
+DEFAULT_TEMPLATE = Path.home() / ".config" / "git" / "repo-template" / "AGENTS.md"
 
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        --no-gitee|--sensitive)
-            skip_gitee=1
-            shift
-            ;;
-        --public)
-            visibility="public"
-            shift
-            ;;
-        --no-create)
-            skip_create=1
-            skip_ssh=1
-            shift
-            ;;
-        --no-ssh)
-            skip_ssh=1
-            shift
-            ;;
-        --)
-            shift
-            if [ "$#" -gt 0 ]; then
-                target_dir="$1"
-                positional_set=1
-                shift
-            fi
-            ;;
-        -*)
-            echo "错误: 未知选项 $1" >&2
-            usage >&2
-            exit 1
-            ;;
-        *)
-            if [ "$positional_set" -eq 1 ]; then
-                echo "错误: 只支持传入一个目标目录参数 ($1)" >&2
-                exit 1
-            fi
-            target_dir="$1"
-            positional_set=1
-            shift
-            ;;
-    esac
-done
 
-mkdir -p "$target_dir"
-abs_dir="$(cd "$target_dir" && pwd)"
-repo_name="$(basename "$abs_dir")"
-local_cfg="$HOME/.gitconfig.local"
-template_file="${AGENTS_TEMPLATE:-$HOME/.config/git/repo-template/AGENTS.md}"
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="git init-multi",
+        description=(
+            "为新项目（或已有项目）执行：\n"
+            "  1. git init（若尚未初始化）\n"
+            "  2. 复制 ~/.config/git/repo-template/AGENTS.md 模板（若目标目录尚无 AGENTS.md）\n"
+            "  3. 从 ~/.gitconfig.local 读取（或在首次使用时交互引导保存）多端配置\n"
+            "  4. 为 origin 绑定 GitHub + VPS（+ 可选 Gitee）推送地址\n"
+            "  5. 若已登录 gh / gitee CLI 且允许建库，自动在远端创建私有库（默认）及 VPS 裸仓库"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--no-gitee",
+        "--sensitive",
+        dest="skip_gitee",
+        action="store_true",
+        help="敏感库模式：不配置 Gitee remote，也不在 Gitee 建库",
+    )
+    parser.add_argument(
+        "--public",
+        dest="visibility",
+        action="store_const",
+        const="public",
+        default="private",
+        help="远端自动建库时设为公开仓库（默认 private 私有）",
+    )
+    parser.add_argument(
+        "--no-create",
+        dest="skip_create",
+        action="store_true",
+        help="只配置本地仓库与 remote，不创建任何远端/VPS 仓库",
+    )
+    parser.add_argument(
+        "--no-ssh",
+        dest="skip_ssh",
+        action="store_true",
+        help="仅跳过 SSH 初始化 VPS 裸仓库",
+    )
+    parser.add_argument(
+        "target_dir",
+        nargs="?",
+        default=".",
+        help="目标仓库目录（默认当前目录）",
+    )
+    return parser.parse_args(argv)
 
-read_git_cfg() {
-    local key="$1"
-    local val=""
-    val="$(git config --get "$key" 2>/dev/null || true)"
-    if [ -z "$val" ] && [ -f "$local_cfg" ]; then
-        val="$(git config --file "$local_cfg" --get "$key" 2>/dev/null || true)"
-    fi
-    printf '%s' "$val"
-}
 
-read_git_cfg_all() {
-    local key="$1"
-    local val=""
-    val="$(git config --get-all "$key" 2>/dev/null || true)"
-    if [ -z "$val" ] && [ -f "$local_cfg" ]; then
-        val="$(git config --file "$local_cfg" --get-all "$key" 2>/dev/null || true)"
-    fi
-    printf '%s' "$val" | tr ',\n' '  '
-}
+def run_cmd(
+    cmd: List[str],
+    *,
+    capture: bool = False,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        check=check,
+    )
 
-ensure_cfg() {
-    local key="$1"
-    local label="$2"
-    local default_val="${3:-}"
-    local multi="${4:-0}"
-    local val=""
-    if [ "$multi" -eq 1 ]; then
-        val="$(read_git_cfg_all "$key")"
-        local trimmed
-        trimmed="$(printf '%s' "$val" | xargs || true)"
-        if [ -n "$trimmed" ]; then
-            printf '%s' "$trimmed"
-            return 0
-        fi
-    else
-        val="$(read_git_cfg "$key")"
-        if [ -n "$val" ]; then
-            printf '%s' "$val"
-            return 0
-        fi
-    fi
 
-    local input=""
-    while [ -z "$input" ]; do
-        if [ -n "$default_val" ]; then
-            printf '%s [默认: %s]: ' "$label" "$default_val" >&2
-            if ! IFS= read -r input; then
-                echo "错误: 非交互模式下缺少配置 $key，请先运行:" >&2
-                echo "  git config --file \"$local_cfg\" $key <值>" >&2
-                exit 1
-            fi
-            [ -z "$input" ] && input="$default_val"
-        else
-            printf '%s: ' "$label" >&2
-            if ! IFS= read -r input; then
-                echo "错误: 非交互模式下缺少配置 $key，请先运行:" >&2
-                echo "  git config --file \"$local_cfg\" $key <值>" >&2
-                exit 1
-            fi
-        fi
-        if [ -z "$input" ]; then
-            printf '该项为必填项，不能为空。\n' >&2
-        fi
-    done
+def read_git_cfg(key: str, *, multi: bool = False) -> str:
+    flag = "--get-all" if multi else "--get"
+    res = run_cmd(["git", "config", flag, key], capture=True)
+    val = res.stdout.strip() if res.returncode == 0 else ""
+    if not val and LOCAL_CFG.is_file():
+        res = run_cmd(
+            ["git", "config", "--file", str(LOCAL_CFG), flag, key],
+            capture=True,
+        )
+        val = res.stdout.strip() if res.returncode == 0 else ""
+    return val
 
-    git config --file "$local_cfg" "$key" "$input"
-    printf '%s' "$input"
-}
 
-# 1. 初始化 Git 仓库
-if [ ! -d "$abs_dir/.git" ]; then
-    git -C "$abs_dir" init
-else
-    echo "ℹ️  已存在 .git，跳过 git init"
-fi
+def parse_host_list(raw: str) -> List[str]:
+    return [item for item in re.split(r"[\s,]+", raw.strip()) if item]
 
-# 2. 复制 AGENTS.md 模板（不覆写已有文件）
-if [ -f "$abs_dir/AGENTS.md" ]; then
-    echo "ℹ️  已存在 AGENTS.md，跳过模板复制"
-elif [ -f "$template_file" ]; then
-    cp "$template_file" "$abs_dir/AGENTS.md"
-    echo "✅ 已复制模板 AGENTS.md -> $abs_dir/AGENTS.md"
-else
-    echo "⚠️  未找到模板文件 $template_file，请先在 dotfiles 仓库运行 ./autoconfig.sh ./dotfiles" >&2
-fi
 
-# 3. 读取或引导写入本地私有配置（~/.gitconfig.local）
-gh_default=""
-if command -v gh >/dev/null 2>&1; then
-    gh_default="$(gh api user --jq .login 2>/dev/null || true)"
-fi
+def normalize_vps_dir(raw: str) -> str:
+    val = raw.strip()
+    if val.startswith("~/"):
+        val = val[2:]
+    val = val.strip("/")
+    if not val or ".." in Path(val).parts:
+        print(
+            f"错误: multi-remote.vps-dir 必须是家目录下的安全相对路径，当前值无效: {raw!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return val
 
-gh_user="$(ensure_cfg "multi-remote.github-user" "请输入 GitHub 用户名" "$gh_default")"
-if [ "$skip_gitee" -eq 0 ]; then
-    gitee_user="$(ensure_cfg "multi-remote.gitee-user" "请输入 Gitee 用户名" "")"
-fi
-vps_hosts="$(ensure_cfg "multi-remote.vps-host" "请输入 VPS SSH 别名（多个用空格或逗号分隔）" "myvps" 1)"
-vps_dir="$(ensure_cfg "multi-remote.vps-dir" "请输入 VPS 裸仓库根目录（相对家目录）" "git-repos")"
 
-# 4. 配置多端 origin（GitHub -> VPS -> Gitee，敏感库跳过 Gitee）
-if git -C "$abs_dir" remote get-url origin >/dev/null 2>&1; then
-    echo "⚠️  已存在 remote 'origin'，跳过覆写（当前配置如下）："
-    git -C "$abs_dir" remote -v
-else
-    gh_url="git@github.com:${gh_user}/${repo_name}.git"
+def ensure_cfg(
+    key: str,
+    label: str,
+    *,
+    default_fn=None,
+    default_val: str = "",
+    multi: bool = False,
+) -> str:
+    val = read_git_cfg(key, multi=multi)
+    if multi:
+        hosts = parse_host_list(val)
+        if hosts:
+            return " ".join(hosts)
+    elif val:
+        return val
 
-    git -C "$abs_dir" remote add origin "$gh_url"
-    git -C "$abs_dir" remote set-url --add --push origin "$gh_url"
-    for vps_host in $vps_hosts; do
-        git -C "$abs_dir" remote set-url --add --push origin "${vps_host}:${vps_dir}/${repo_name}.git"
-    done
-    if [ "$skip_gitee" -eq 0 ]; then
-        gitee_url="git@gitee.com:${gitee_user}/${repo_name}.git"
-        git -C "$abs_dir" remote set-url --add --push origin "$gitee_url"
-    else
-        echo "ℹ️  已开启敏感库模式，跳过配置 Gitee remote"
-    fi
+    if not default_val and default_fn is not None:
+        default_val = default_fn()
 
-    echo "✅ 多端 remote 配置完成:"
-    git -C "$abs_dir" remote -v
-fi
+    user_input = ""
+    while not user_input:
+        prompt = f"{label} [默认: {default_val}]: " if default_val else f"{label}: "
+        try:
+            sys.stderr.write(prompt)
+            sys.stderr.flush()
+            line = sys.stdin.readline()
+        except KeyboardInterrupt:
+            sys.stderr.write("\n")
+            sys.exit(130)
 
-# 5. 自动创建远端仓库（GitHub + Gitee + VPS）
-if [ "$skip_create" -eq 0 ]; then
-    # 5a. GitHub
-    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-        if gh repo view "${gh_user}/${repo_name}" >/dev/null 2>&1; then
-            echo "ℹ️  GitHub 仓库已存在: ${gh_user}/${repo_name}"
-        elif gh repo create "${gh_user}/${repo_name}" "--${visibility}" >/dev/null; then
-            echo "✅ GitHub 仓库已创建 (${visibility}): ${gh_user}/${repo_name}"
-        else
-            echo "⚠️  GitHub 仓库创建失败，可稍后手动执行: gh repo create \"${gh_user}/${repo_name}\" --${visibility}" >&2
-        fi
-    else
-        echo "ℹ️  未检测到已登录的 gh CLI，跳过 GitHub 自动建库"
-    fi
+        if line == "":
+            print(f"错误: 非交互模式下缺少配置 {key}，请先运行:", file=sys.stderr)
+            print(f'  git config --file "{LOCAL_CFG}" {key} <值>', file=sys.stderr)
+            sys.exit(1)
 
-    # 5b. Gitee
-    if [ "$skip_gitee" -eq 0 ]; then
-        if command -v gitee >/dev/null 2>&1 && gitee auth status --no-tui >/dev/null 2>&1; then
-            if gitee repo view "${gitee_user}/${repo_name}" --no-tui >/dev/null 2>&1; then
-                echo "ℹ️  Gitee 仓库已存在: ${gitee_user}/${repo_name}"
-            else
-                if [ "$visibility" = "private" ]; then
-                    gitee_vis_flag="--private"
-                else
-                    gitee_vis_flag=""
-                fi
-                if gitee repo create -n "${repo_name}" ${gitee_vis_flag} --no-tui >/dev/null; then
-                    echo "✅ Gitee 仓库已创建 (${visibility}): ${gitee_user}/${repo_name}"
-                else
-                    echo "⚠️  Gitee 仓库创建失败，可稍后手动执行: gitee repo create -n \"${repo_name}\" ${gitee_vis_flag}" >&2
-                fi
-            fi
-        else
-            echo "ℹ️  未检测到已登录的 gitee CLI，跳过 Gitee 自动建库（可执行 gitee auth login）"
-        fi
-    fi
-fi
+        user_input = line.strip()
+        if not user_input and default_val:
+            user_input = default_val
 
-# 5c. VPS 裸仓库
-if [ "$skip_ssh" -eq 0 ]; then
-    for vps_host in $vps_hosts; do
-        echo "正在通过 SSH 在 ${vps_host} 初始化裸仓库 ~/${vps_dir}/${repo_name}.git ..."
-        if ssh -n -o ConnectTimeout=8 "$vps_host" "mkdir -p \"\$HOME/${vps_dir}\" && { [ -d \"\$HOME/${vps_dir}/${repo_name}.git\" ] || git init --bare \"\$HOME/${vps_dir}/${repo_name}.git\"; }"; then
-            echo "✅ VPS 裸仓库已就绪: ${vps_host}:${vps_dir}/${repo_name}.git"
-        else
-            echo "⚠️  VPS (${vps_host}) 裸仓库自动初始化失败，可稍后手动执行:" >&2
-            echo "    ssh ${vps_host} \"mkdir -p ~/${vps_dir} && git init --bare ~/${vps_dir}/${repo_name}.git\"" >&2
-        fi
-    done
-fi
+        if multi:
+            hosts = parse_host_list(user_input)
+            user_input = " ".join(hosts)
+
+        if not user_input:
+            print("该项为必填项，不能为空。", file=sys.stderr)
+
+    run_cmd(["git", "config", "--file", str(LOCAL_CFG), key, user_input], check=True)
+    return user_input
+
+
+def detect_gh_user() -> str:
+    if shutil.which("gh") is None:
+        return ""
+    res = run_cmd(["gh", "api", "user", "--jq", ".login"], capture=True)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def main() -> int:
+    # Git 执行 `!` 别名时会切到父仓库根并设置 GIT_PREFIX；先还原到用户原始目录
+    git_prefix = os.environ.get("GIT_PREFIX")
+    if git_prefix:
+        os.chdir(git_prefix)
+
+    args = parse_args()
+    skip_ssh = args.skip_ssh or args.skip_create
+
+    target_path = Path(args.target_dir).expanduser()
+    # 先校验目标路径本身不是根目录再创建
+    resolved_preview = target_path.resolve()
+    if resolved_preview == Path(resolved_preview.anchor) or not resolved_preview.name:
+        print(f"错误: 拒绝在根目录执行 git init-multi: {resolved_preview}", file=sys.stderr)
+        return 1
+
+    target_path.mkdir(parents=True, exist_ok=True)
+    abs_dir = target_path.resolve()
+    repo_name = abs_dir.name
+    template_file = Path(
+        os.environ.get("AGENTS_TEMPLATE", str(DEFAULT_TEMPLATE))
+    ).expanduser()
+
+    # 1. 初始化 Git 仓库
+    if not (abs_dir / ".git").exists():
+        run_cmd(["git", "-C", str(abs_dir), "init"], check=True)
+    else:
+        print("ℹ️  已存在 .git，跳过 git init")
+
+    # 读取当前默认分支名，用于同步 VPS 裸仓库 HEAD
+    branch_res = run_cmd(
+        ["git", "-C", str(abs_dir), "symbolic-ref", "--short", "HEAD"],
+        capture=True,
+    )
+    default_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else "main"
+
+    # 2. 复制 AGENTS.md 模板（不覆写已有文件或软链）
+    dest_agents = abs_dir / "AGENTS.md"
+    if dest_agents.exists() or dest_agents.is_symlink():
+        print("ℹ️  已存在 AGENTS.md，跳过模板复制")
+    elif template_file.is_file():
+        shutil.copy2(template_file, dest_agents)
+        print(f"✅ 已复制模板 AGENTS.md -> {dest_agents}")
+    else:
+        print(
+            f"⚠️  未找到模板文件 {template_file}，请先在 dotfiles 仓库运行 ./autoconfig.py ./dotfiles",
+            file=sys.stderr,
+        )
+
+    # 3. 读取或引导写入本地私有配置（~/.gitconfig.local）
+    gh_user = ensure_cfg(
+        "multi-remote.github-user",
+        "请输入 GitHub 用户名",
+        default_fn=detect_gh_user,
+    )
+    gitee_user = ""
+    if not args.skip_gitee:
+        gitee_user = ensure_cfg("multi-remote.gitee-user", "请输入 Gitee 用户名")
+
+    vps_hosts_str = ensure_cfg(
+        "multi-remote.vps-host",
+        "请输入 VPS SSH 别名（多个用空格或逗号分隔）",
+        default_val="myvps",
+        multi=True,
+    )
+    vps_hosts = parse_host_list(vps_hosts_str)
+    vps_dir = normalize_vps_dir(
+        ensure_cfg(
+            "multi-remote.vps-dir",
+            "请输入 VPS 裸仓库根目录（相对家目录）",
+            default_val="git-repos",
+        )
+    )
+
+    # 4. 配置多端 origin（GitHub -> VPS -> Gitee，敏感库跳过 Gitee）
+    origin_check = run_cmd(
+        ["git", "-C", str(abs_dir), "remote", "get-url", "origin"],
+        capture=True,
+    )
+    if origin_check.returncode == 0:
+        print("⚠️  已存在 remote 'origin'，跳过覆写（当前配置如下）：")
+        run_cmd(["git", "-C", str(abs_dir), "remote", "-v"])
+    else:
+        gh_url = f"git@github.com:{gh_user}/{repo_name}.git"
+        run_cmd(["git", "-C", str(abs_dir), "remote", "add", "origin", gh_url], check=True)
+        run_cmd(
+            ["git", "-C", str(abs_dir), "remote", "set-url", "--add", "--push", "origin", gh_url],
+            check=True,
+        )
+        for vps_host in vps_hosts:
+            vps_url = f"{vps_host}:{vps_dir}/{repo_name}.git"
+            run_cmd(
+                ["git", "-C", str(abs_dir), "remote", "set-url", "--add", "--push", "origin", vps_url],
+                check=True,
+            )
+        if not args.skip_gitee:
+            gitee_url = f"git@gitee.com:{gitee_user}/{repo_name}.git"
+            run_cmd(
+                ["git", "-C", str(abs_dir), "remote", "set-url", "--add", "--push", "origin", gitee_url],
+                check=True,
+            )
+        else:
+            print("ℹ️  已开启敏感库模式，跳过配置 Gitee remote")
+
+        print("✅ 多端 remote 配置完成:")
+        run_cmd(["git", "-C", str(abs_dir), "remote", "-v"])
+
+    # 5. 自动创建远端仓库（GitHub + Gitee + VPS）
+    if not args.skip_create:
+        # 5a. GitHub
+        if shutil.which("gh") and run_cmd(["gh", "auth", "status"], capture=True).returncode == 0:
+            full_gh = f"{gh_user}/{repo_name}"
+            if run_cmd(["gh", "repo", "view", full_gh], capture=True).returncode == 0:
+                print(f"ℹ️  GitHub 仓库已存在: {full_gh}")
+            elif (
+                run_cmd(
+                    ["gh", "repo", "create", full_gh, f"--{args.visibility}"],
+                    capture=True,
+                ).returncode
+                == 0
+            ):
+                print(f"✅ GitHub 仓库已创建 ({args.visibility}): {full_gh}")
+            else:
+                print(
+                    f'⚠️  GitHub 仓库创建失败，可稍后手动执行: gh repo create "{full_gh}" --{args.visibility}',
+                    file=sys.stderr,
+                )
+        else:
+            print("ℹ️  未检测到已登录的 gh CLI，跳过 GitHub 自动建库")
+
+        # 5b. Gitee
+        if not args.skip_gitee:
+            if (
+                shutil.which("gitee")
+                and run_cmd(["gitee", "auth", "status", "--no-tui"], capture=True).returncode == 0
+            ):
+                full_gitee = f"{gitee_user}/{repo_name}"
+                if run_cmd(["gitee", "repo", "view", full_gitee, "--no-tui"], capture=True).returncode == 0:
+                    print(f"ℹ️  Gitee 仓库已存在: {full_gitee}")
+                else:
+                    gitee_cmd = ["gitee", "repo", "create", "-n", repo_name]
+                    if args.visibility == "private":
+                        gitee_cmd.append("--private")
+                    gitee_cmd.append("--no-tui")
+                    if run_cmd(gitee_cmd, capture=True).returncode == 0:
+                        print(f"✅ Gitee 仓库已创建 ({args.visibility}): {full_gitee}")
+                    else:
+                        vis_hint = " --private" if args.visibility == "private" else ""
+                        print(
+                            f'⚠️  Gitee 仓库创建失败，可稍后手动执行: gitee repo create -n "{repo_name}"{vis_hint}',
+                            file=sys.stderr,
+                        )
+            else:
+                print("ℹ️  未检测到已登录的 gitee CLI，跳过 Gitee 自动建库（可执行 gitee auth login）")
+
+    # 5c. VPS 裸仓库
+    if not skip_ssh:
+        rel_dir_q = shlex.quote(vps_dir)
+        rel_repo_q = shlex.quote(f"{vps_dir}/{repo_name}.git")
+        head_ref_q = shlex.quote(f"refs/heads/{default_branch}")
+        remote_cmd = (
+            f'mkdir -p "$HOME/"{rel_dir_q} && '
+            f'if [ ! -d "$HOME/"{rel_repo_q} ]; then '
+            f'git init --bare "$HOME/"{rel_repo_q} && '
+            f'git --git-dir="$HOME/"{rel_repo_q} symbolic-ref HEAD {head_ref_q}; '
+            f'fi'
+        )
+        for vps_host in vps_hosts:
+            print(f"正在通过 SSH 在 {vps_host} 初始化裸仓库 ~/{vps_dir}/{repo_name}.git ...")
+            res = run_cmd(["ssh", "-n", "-o", "ConnectTimeout=8", vps_host, remote_cmd])
+            if res.returncode == 0:
+                print(f"✅ VPS 裸仓库已就绪: {vps_host}:{vps_dir}/{repo_name}.git")
+            else:
+                print(
+                    f"⚠️  VPS ({vps_host}) 裸仓库自动初始化失败，可稍后手动执行:\n"
+                    f'    ssh {shlex.quote(vps_host)} "mkdir -p ~/{vps_dir} && git init --bare ~/{vps_dir}/{repo_name}.git"',
+                    file=sys.stderr,
+                )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
