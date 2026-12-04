@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat << 'EOF'
+用法: git init-multi [选项] [目标目录]
+
+为新项目（或已有项目）执行：
+  1. git init（若尚未初始化）
+  2. 复制 ~/.config/git/repo-template/AGENTS.md 模板（若目标目录尚无 AGENTS.md）
+  3. 从 ~/.gitconfig.local 读取（或在首次使用时交互引导保存）多端配置
+  4. 为 origin 绑定 GitHub + VPS（+ 可选 Gitee）推送地址
+  5. 若已登录 gh / gitee CLI 且允许建库，自动在远端创建私有库（默认）及 VPS 裸仓库
+
+选项:
+  --no-gitee, --sensitive  敏感库模式：不配置 Gitee remote，也不在 Gitee 建库
+  --public                 远端自动建库时设为公开仓库（默认 --private 私有）
+  --no-create              只配置本地仓库与 remote，不创建任何远端/VPS 仓库
+  --no-ssh                 仅跳过 SSH 初始化 VPS 裸仓库
+  -h, --help               显示帮助信息
+EOF
+}
+
+skip_gitee=0
+skip_ssh=0
+skip_create=0
+visibility="private"
+target_dir="."
+positional_set=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --no-gitee|--sensitive)
+            skip_gitee=1
+            shift
+            ;;
+        --public)
+            visibility="public"
+            shift
+            ;;
+        --no-create)
+            skip_create=1
+            skip_ssh=1
+            shift
+            ;;
+        --no-ssh)
+            skip_ssh=1
+            shift
+            ;;
+        --)
+            shift
+            if [ "$#" -gt 0 ]; then
+                target_dir="$1"
+                positional_set=1
+                shift
+            fi
+            ;;
+        -*)
+            echo "错误: 未知选项 $1" >&2
+            usage >&2
+            exit 1
+            ;;
+        *)
+            if [ "$positional_set" -eq 1 ]; then
+                echo "错误: 只支持传入一个目标目录参数 ($1)" >&2
+                exit 1
+            fi
+            target_dir="$1"
+            positional_set=1
+            shift
+            ;;
+    esac
+done
+
+mkdir -p "$target_dir"
+abs_dir="$(cd "$target_dir" && pwd)"
+repo_name="$(basename "$abs_dir")"
+local_cfg="$HOME/.gitconfig.local"
+template_file="${AGENTS_TEMPLATE:-$HOME/.config/git/repo-template/AGENTS.md}"
+
+read_git_cfg() {
+    local key="$1"
+    local val=""
+    val="$(git config --get "$key" 2>/dev/null || true)"
+    if [ -z "$val" ] && [ -f "$local_cfg" ]; then
+        val="$(git config --file "$local_cfg" --get "$key" 2>/dev/null || true)"
+    fi
+    printf '%s' "$val"
+}
+
+read_git_cfg_all() {
+    local key="$1"
+    local val=""
+    val="$(git config --get-all "$key" 2>/dev/null || true)"
+    if [ -z "$val" ] && [ -f "$local_cfg" ]; then
+        val="$(git config --file "$local_cfg" --get-all "$key" 2>/dev/null || true)"
+    fi
+    printf '%s' "$val" | tr ',\n' '  '
+}
+
+ensure_cfg() {
+    local key="$1"
+    local label="$2"
+    local default_val="${3:-}"
+    local multi="${4:-0}"
+    local val=""
+    if [ "$multi" -eq 1 ]; then
+        val="$(read_git_cfg_all "$key")"
+        local trimmed
+        trimmed="$(printf '%s' "$val" | xargs || true)"
+        if [ -n "$trimmed" ]; then
+            printf '%s' "$trimmed"
+            return 0
+        fi
+    else
+        val="$(read_git_cfg "$key")"
+        if [ -n "$val" ]; then
+            printf '%s' "$val"
+            return 0
+        fi
+    fi
+
+    local input=""
+    while [ -z "$input" ]; do
+        if [ -n "$default_val" ]; then
+            printf '%s [默认: %s]: ' "$label" "$default_val" >&2
+            if ! IFS= read -r input; then
+                echo "错误: 非交互模式下缺少配置 $key，请先运行:" >&2
+                echo "  git config --file \"$local_cfg\" $key <值>" >&2
+                exit 1
+            fi
+            [ -z "$input" ] && input="$default_val"
+        else
+            printf '%s: ' "$label" >&2
+            if ! IFS= read -r input; then
+                echo "错误: 非交互模式下缺少配置 $key，请先运行:" >&2
+                echo "  git config --file \"$local_cfg\" $key <值>" >&2
+                exit 1
+            fi
+        fi
+        if [ -z "$input" ]; then
+            printf '该项为必填项，不能为空。\n' >&2
+        fi
+    done
+
+    git config --file "$local_cfg" "$key" "$input"
+    printf '%s' "$input"
+}
+
+# 1. 初始化 Git 仓库
+if [ ! -d "$abs_dir/.git" ]; then
+    git -C "$abs_dir" init
+else
+    echo "ℹ️  已存在 .git，跳过 git init"
+fi
+
+# 2. 复制 AGENTS.md 模板（不覆写已有文件）
+if [ -f "$abs_dir/AGENTS.md" ]; then
+    echo "ℹ️  已存在 AGENTS.md，跳过模板复制"
+elif [ -f "$template_file" ]; then
+    cp "$template_file" "$abs_dir/AGENTS.md"
+    echo "✅ 已复制模板 AGENTS.md -> $abs_dir/AGENTS.md"
+else
+    echo "⚠️  未找到模板文件 $template_file，请先在 dotfiles 仓库运行 ./autoconfig.sh ./dotfiles" >&2
+fi
+
+# 3. 读取或引导写入本地私有配置（~/.gitconfig.local）
+gh_default=""
+if command -v gh >/dev/null 2>&1; then
+    gh_default="$(gh api user --jq .login 2>/dev/null || true)"
+fi
+
+gh_user="$(ensure_cfg "multi-remote.github-user" "请输入 GitHub 用户名" "$gh_default")"
+if [ "$skip_gitee" -eq 0 ]; then
+    gitee_user="$(ensure_cfg "multi-remote.gitee-user" "请输入 Gitee 用户名" "")"
+fi
+vps_hosts="$(ensure_cfg "multi-remote.vps-host" "请输入 VPS SSH 别名（多个用空格或逗号分隔）" "myvps" 1)"
+vps_dir="$(ensure_cfg "multi-remote.vps-dir" "请输入 VPS 裸仓库根目录（相对家目录）" "git-repos")"
+
+# 4. 配置多端 origin（GitHub -> VPS -> Gitee，敏感库跳过 Gitee）
+if git -C "$abs_dir" remote get-url origin >/dev/null 2>&1; then
+    echo "⚠️  已存在 remote 'origin'，跳过覆写（当前配置如下）："
+    git -C "$abs_dir" remote -v
+else
+    gh_url="git@github.com:${gh_user}/${repo_name}.git"
+
+    git -C "$abs_dir" remote add origin "$gh_url"
+    git -C "$abs_dir" remote set-url --add --push origin "$gh_url"
+    for vps_host in $vps_hosts; do
+        git -C "$abs_dir" remote set-url --add --push origin "${vps_host}:${vps_dir}/${repo_name}.git"
+    done
+    if [ "$skip_gitee" -eq 0 ]; then
+        gitee_url="git@gitee.com:${gitee_user}/${repo_name}.git"
+        git -C "$abs_dir" remote set-url --add --push origin "$gitee_url"
+    else
+        echo "ℹ️  已开启敏感库模式，跳过配置 Gitee remote"
+    fi
+
+    echo "✅ 多端 remote 配置完成:"
+    git -C "$abs_dir" remote -v
+fi
+
+# 5. 自动创建远端仓库（GitHub + Gitee + VPS）
+if [ "$skip_create" -eq 0 ]; then
+    # 5a. GitHub
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        if gh repo view "${gh_user}/${repo_name}" >/dev/null 2>&1; then
+            echo "ℹ️  GitHub 仓库已存在: ${gh_user}/${repo_name}"
+        elif gh repo create "${gh_user}/${repo_name}" "--${visibility}" >/dev/null; then
+            echo "✅ GitHub 仓库已创建 (${visibility}): ${gh_user}/${repo_name}"
+        else
+            echo "⚠️  GitHub 仓库创建失败，可稍后手动执行: gh repo create \"${gh_user}/${repo_name}\" --${visibility}" >&2
+        fi
+    else
+        echo "ℹ️  未检测到已登录的 gh CLI，跳过 GitHub 自动建库"
+    fi
+
+    # 5b. Gitee
+    if [ "$skip_gitee" -eq 0 ]; then
+        if command -v gitee >/dev/null 2>&1 && gitee auth status --no-tui >/dev/null 2>&1; then
+            if gitee repo view "${gitee_user}/${repo_name}" --no-tui >/dev/null 2>&1; then
+                echo "ℹ️  Gitee 仓库已存在: ${gitee_user}/${repo_name}"
+            else
+                if [ "$visibility" = "private" ]; then
+                    gitee_vis_flag="--private"
+                else
+                    gitee_vis_flag=""
+                fi
+                if gitee repo create -n "${repo_name}" ${gitee_vis_flag} --no-tui >/dev/null; then
+                    echo "✅ Gitee 仓库已创建 (${visibility}): ${gitee_user}/${repo_name}"
+                else
+                    echo "⚠️  Gitee 仓库创建失败，可稍后手动执行: gitee repo create -n \"${repo_name}\" ${gitee_vis_flag}" >&2
+                fi
+            fi
+        else
+            echo "ℹ️  未检测到已登录的 gitee CLI，跳过 Gitee 自动建库（可执行 gitee auth login）"
+        fi
+    fi
+fi
+
+# 5c. VPS 裸仓库
+if [ "$skip_ssh" -eq 0 ]; then
+    for vps_host in $vps_hosts; do
+        echo "正在通过 SSH 在 ${vps_host} 初始化裸仓库 ~/${vps_dir}/${repo_name}.git ..."
+        if ssh -n -o ConnectTimeout=8 "$vps_host" "mkdir -p \"\$HOME/${vps_dir}\" && { [ -d \"\$HOME/${vps_dir}/${repo_name}.git\" ] || git init --bare \"\$HOME/${vps_dir}/${repo_name}.git\"; }"; then
+            echo "✅ VPS 裸仓库已就绪: ${vps_host}:${vps_dir}/${repo_name}.git"
+        else
+            echo "⚠️  VPS (${vps_host}) 裸仓库自动初始化失败，可稍后手动执行:" >&2
+            echo "    ssh ${vps_host} \"mkdir -p ~/${vps_dir} && git init --bare ~/${vps_dir}/${repo_name}.git\"" >&2
+        fi
+    done
+fi

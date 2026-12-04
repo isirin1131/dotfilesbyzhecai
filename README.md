@@ -8,18 +8,21 @@
 ./autoconfig.sh ./dotfiles
 ```
 
-将 `dotfiles/` 中的文件递归地符号链接到 `$HOME`，自动处理 `.config/` 子目录结构。
+将 `dotfiles/` 中的文件递归地符号链接到 `$HOME`，自动处理 `.config/` 与 `.local/` 子目录结构。
 注意：新增配置文件后需要重新运行一次该脚本，新文件才会被链接。
 
 ## 目录结构
 
 ```
 dotfiles/
-├── .config/nvim/      # Neovim 配置（lazy.nvim）
-├── .gitconfig         # Git 用户、别名、编辑器、全局 ignore、提交模板
+├── .config/
+│   ├── git/repo-template/AGENTS.md  # 新建仓库时复制的 AGENTS.md 模板
+│   └── nvim/                        # Neovim 配置（lazy.nvim）
+├── .local/bin/git-init-multi        # 初始化多端 remote + AGENTS.md 的 Git 子命令
+├── .gitconfig                       # Git 用户、别名、编辑器、全局 ignore、提交模板
 ├── .gitignore_global
-├── .gitmessage        # 约定式提交模板
-└── .vimrc             # Vim 配置
+├── .gitmessage                      # 约定式提交模板
+└── .vimrc                           # Vim 配置
 ```
 
 ## Neovim 配置
@@ -96,6 +99,7 @@ Leader 键为空格，以下为全部自定义键位：
 ## 其他脚本
 
 - `autofetch.sh` — 扫描 `$HOME` 一级子目录下的 git 仓库，批量 `git fetch --all --prune`
+- `git init-multi [目录]`（位于 `dotfiles/.local/bin/git-init-multi`）— 初始化 Git 仓库、复制 `~/.config/git/repo-template/AGENTS.md`（已有则跳过），绑定 GitHub + VPS + Gitee 多端 `pushurl`，并在已登录 `gh` / `gitee` CLI 时自动创建私有远端库及 VPS 裸仓库；敏感库可加 `--no-gitee`（或 `--sensitive`）跳过 Gitee。本机账号与 VPS 别名首次运行引导写入 `~/.gitconfig.local`（不入库）
 
 ## Git 提交规范
 

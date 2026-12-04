@@ -3,6 +3,7 @@
 	email = 13793971886@139.com
 [alias]
 	lg = log --color --all --graph --pretty=format:'%Cred%h%Creset -%C(yellow)%d%Creset %s %Cgreen(%cr) %C(bold blue)<%an>%Creset' --abbrev-commit
+	init-multi = !~/.local/bin/git-init-multi
 [core]
 	excludesfile = ~/.gitignore_global
 	editor = nvim
@@ -19,3 +20,5 @@
 	clean = git-lfs clean -- %f
 	smudge = git-lfs smudge -- %f
 	process = git-lfs filter-process
+[include]
+	path = ~/.gitconfig.local
